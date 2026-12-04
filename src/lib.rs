@@ -1,5 +1,6 @@
 pub mod app;
 pub mod cli;
+pub mod clipboard;
 pub mod document;
 pub mod graphics;
 pub mod highlight;
@@ -11,5 +12,6 @@ pub mod picture;
 pub mod profile;
 pub mod reload;
 pub mod search;
+pub mod selection;
 pub mod source;
 pub mod terminal;

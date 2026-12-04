@@ -1,6 +1,7 @@
 use crate::{
     app::{Action, App},
     cli::GraphicsMode,
+    clipboard::{self, Clipboard, Outcome},
     graphics::{Capabilities, Kitty},
     input::{Decoder, InputEvent},
     jobs::Manager,
@@ -165,7 +166,7 @@ fn restore() {
     let _ = execute!(stdout, EndSynchronizedUpdate);
     crate::graphics::cleanup();
     if MOUSE.swap(false, Ordering::SeqCst) {
-        let _ = write!(stdout, "\x1b[?1000l\x1b[?1006l");
+        let _ = write!(stdout, "\x1b[?1002l\x1b[?1000l\x1b[?1006l");
     }
     if PASTE.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout, DisableBracketedPaste);
@@ -200,7 +201,8 @@ impl Guard {
         CURSOR.store(true, Ordering::SeqCst);
         execute!(output, Hide)?;
         MOUSE.store(true, Ordering::SeqCst);
-        write!(output, "\x1b[?1000h\x1b[?1006h")?;
+        // 1002はボタンを押している間の移動も報告させる（ドラッグでの選択、仕様4.6節）。
+        write!(output, "\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
         PASTE.store(true, Ordering::SeqCst);
         execute!(output, EnableBracketedPaste)?;
         Ok(result)
@@ -251,6 +253,7 @@ pub fn run(
     crate::profile::finish()?;
     let mut decoder = Decoder::default();
     let mut kitty = Kitty::default();
+    let mut clipboard = Clipboard::default();
     let mut math = configure_graphics(&mut app, options, &mut decoder, None)?;
     // 画像表示の可否を決めたか。数式のない文書では決めず、再読込で数式が現れたときに確かめる。
     let mut graphics_decided = has_graphics(&app);
@@ -298,6 +301,10 @@ pub fn run(
         {
             dirty |= app.set_images(views, Status::Pending);
         }
+        if let Some(outcome) = clipboard.poll() {
+            copied(&mut app, outcome, terminal.backend_mut())?;
+            dirty = true;
+        }
         // コードの色は別スレッドで確定していく。画面に未確定の行があるときだけ描き直す。
         dirty |= app.highlight_progressed();
         if dirty && last_draw.elapsed() >= FRAME {
@@ -344,6 +351,10 @@ pub fn run(
                             }
                             None => app.set_notice("stdinは再読込できません"),
                         },
+                        Action::Copy(text) => {
+                            clipboard.copy(text);
+                            app.set_notice("コピー中");
+                        }
                         Action::None => {}
                     }
                     dirty = true;
@@ -381,6 +392,25 @@ pub fn run(
             dirty = true;
         }
     }
+}
+
+/// クリップボードへの書き込みの結果を知らせる。外部コマンドが使えなければOSC 52を送る。
+/// OSC 52は端末から成否が返らないため、送ったことだけを知らせる（仕様4.6節）。
+fn copied(app: &mut App, outcome: Outcome, output: &mut impl Write) -> io::Result<()> {
+    match outcome {
+        Outcome::Copied(tool) => app.set_notice(&format!("コピーしました（{tool}）")),
+        Outcome::Terminal(text) if text.len() > clipboard::OSC52_LIMIT => app.set_notice(&format!(
+            "コピー失敗: OSC 52の上限{}バイト超過",
+            clipboard::OSC52_LIMIT
+        )),
+        Outcome::Terminal(text) => {
+            let tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+            output.write_all(clipboard::osc52(&text, tmux).as_bytes())?;
+            output.flush()?;
+            app.set_notice("OSC 52でコピーを依頼しました");
+        }
+    }
+    Ok(())
 }
 
 /// 転送失敗後はこの起動中に画像を再試行せず、テキスト表示へ戻す。

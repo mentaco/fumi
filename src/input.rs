@@ -1,5 +1,7 @@
 //! 端末応答を入力から分離する。遅延OSC/APC応答をキーとして配送しない。
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use std::{
     collections::VecDeque,
     io,
@@ -215,7 +217,7 @@ impl Decoder {
         Step::Wait
     }
 
-    /// CSI列。キー、SGRマウスのホイール、貼り付け開始、端末応答を区別する。
+    /// CSI列。キー、SGRマウス、貼り付け開始、端末応答を区別する。
     fn decode_csi(&mut self) -> Step {
         let Some(end) = self.bytes[2..]
             .iter()
@@ -243,14 +245,12 @@ impl Decoder {
                 .split(';')
                 .filter_map(|s| s.parse().ok())
                 .collect();
-            if parts.len() == 3 && sequence.ends_with('M') && matches!(parts[0] & 0x7f, 64 | 65) {
+            if parts.len() == 3
+                && let Some(kind) = mouse_kind(parts[0], sequence.ends_with('M'))
+            {
                 self.events
                     .push_back(InputEvent::User(Event::Mouse(MouseEvent {
-                        kind: if parts[0] & 1 == 0 {
-                            MouseEventKind::ScrollUp
-                        } else {
-                            MouseEventKind::ScrollDown
-                        },
+                        kind,
                         column: parts[1].saturating_sub(1),
                         row: parts[2].saturating_sub(1),
                         modifiers: KeyModifiers::NONE,
@@ -292,6 +292,20 @@ impl Decoder {
         }
         Step::Next
     }
+}
+
+/// SGRマウス報告のボタン番号と押下（`M`）／解放（`m`）から、扱う操作を求める。
+/// ホイールと左ボタンの押下・ドラッグ・解放だけを扱う。修飾キーのビットは無視する。
+fn mouse_kind(button: u16, press: bool) -> Option<MouseEventKind> {
+    let button = button & !(4 | 8 | 16);
+    Some(match (button, press) {
+        (64, true) => MouseEventKind::ScrollUp,
+        (65, true) => MouseEventKind::ScrollDown,
+        (0, true) => MouseEventKind::Down(MouseButton::Left),
+        (32, true) => MouseEventKind::Drag(MouseButton::Left),
+        (0, false) => MouseEventKind::Up(MouseButton::Left),
+        _ => return None,
+    })
 }
 
 pub fn read(decoder: &mut Decoder, timeout: Duration) -> io::Result<()> {

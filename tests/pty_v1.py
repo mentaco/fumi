@@ -278,6 +278,62 @@ def input_and_mouse():
         session.close()
 
 
+def copy_selection():
+    """選択した行のコピー（仕様4.6節）。外部コマンドがなければOSC 52、あればそのコマンド。"""
+    with tempfile.TemporaryDirectory(prefix="fumi-copy-") as directory:
+        document = Path(directory) / "copy.md"
+        document.write_text("- 一行目\n- **二行目**\n\n後\n")
+        expected = "- 一行目\n- **二行目**"
+
+        # 外部コマンドが見つからない: OSC 52で送る。
+        session = Session(["--plain", document], extra_env={"PATH": "/nonexistent-fumi-test"})
+        try:
+            session.started()
+            assert b"\x1b[?1002h" in session.data
+            # Vで行のカーソルを出し、Spaceで開始、jで伸ばし、Enterで確定する。
+            session.send(b"V j\r")
+            encoded = base64.b64encode(expected.encode())
+            until = time.monotonic() + 3
+            while b"\x1b]52;c;" + encoded + b"\x1b\\" not in session.data:
+                session.pump(.02)
+                assert time.monotonic() < until, bytes(session.data[-400:])
+            session.send(b"q")
+            session.wait(0)
+            assert b"\x1b[?1002l" in session.data
+        finally:
+            session.close()
+
+        # 外部コマンドがある: OSC 52は送らない。マウスのドラッグでも選べる。
+        clip = Path(directory) / "clip"
+        for name in ["pbcopy", "xclip"]:
+            tool = Path(directory) / name
+            tool.write_text('#!/bin/sh\ncat > "$FUMI_TEST_CLIP"\n')
+            tool.chmod(0o700)
+        session = Session(["--plain", document], extra_env={
+            "PATH": directory + os.pathsep + "/usr/bin" + os.pathsep + "/bin",
+            "DISPLAY": ":fumi-test",
+            "FUMI_TEST_CLIP": str(clip),
+        })
+        try:
+            session.started()
+            # 1行目の「一」を押し、2行目の行末より右までドラッグして離す（文字単位）。
+            session.send(b"\x1b[<0;5;1M\x1b[<32;30;2M\x1b[<0;30;2m\r")
+            until = time.monotonic() + 3
+            while not (clip.exists() and clip.read_text() == expected):
+                session.pump(.02)
+                assert time.monotonic() < until, clip.read_text() if clip.exists() else "未作成"
+            until = time.monotonic() + 3
+            # 画面は差分で更新されるため、ステータスの変わった部分（コマンド名）で確かめる。
+            while not ("（pbcopy）" in session.visible() or "（xclip）" in session.visible()):
+                session.pump(.02)
+                assert time.monotonic() < until, session.visible()
+            assert b"\x1b]52;" not in session.data
+            session.send(b"q")
+            session.wait(0)
+        finally:
+            session.close()
+
+
 def retry_slow_setup(callback, reasons, attempts=5):
     """`reasons` のいずれかで失敗した試行だけをやり直す。
 
@@ -324,6 +380,7 @@ def run():
     case("照会中の入力保持・遅延応答", query_keys_and_late_replies)
     case("転送失敗のテキスト復帰", transfer_failure)
     case("検索UTF-8・取消・貼付け・ホイール・復旧", input_and_mouse)
+    case("選択のコピー（OSC 52・外部コマンド・ドラッグ）", copy_selection)
 
 
 if __name__ == "__main__":

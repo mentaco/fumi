@@ -8,9 +8,12 @@ use crate::{
     },
     math::{Status, View},
     search::{self, Search, Segment},
+    selection::{self, Mode, Pos, Selection},
     source::sanitize,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -35,7 +38,7 @@ const WHEEL_LINES: usize = 3;
 /// ヘルプの本文。操作の数値は定数から埋め込み、実装との食い違いを防ぐ。
 fn help_text() -> String {
     format!(
-        "# fumi 操作一覧\n\n読み取り専用Markdownビューア（v1）\n\nj / ↓ : 1表示行下\nk / ↑ : 1表示行上\nCtrl+d / Ctrl+u : 半画面下 / 上\nCtrl+f / PageDown : 1画面下（1行重複）\nCtrl+b / PageUp : 1画面上（1行重複）\ngg / Home : 先頭\nG / End : 末尾\n? : ヘルプを開閉\nR : 文書を再読込（ファイル入力のみ）\nq : ツールを終了（ヘルプ表示中も同じ）\nEsc : 検索語・ハイライトを解除、ヘルプから本文へ戻る\n/ : 検索入力（最大{SEARCH_LIMIT}書記素）\nn / N : 次 / 前の一致（循環）\nホイール : {WHEEL_LINES}表示行上下\n検索中 Enter : 確定、Esc / Ctrl+c : 取消\n検索中 Backspace : 1書記素削除、Ctrl+u : 全消去\nCtrl+c : 割り込み終了（130）\nCtrl+z : 中断、fgで復帰\n\nヘルプでも移動できます。本文位置は変わりません。\nサイズ不足中はq / Ctrl+cで終了できます。\n\nfumi - : パイプ・リダイレクトの標準入力を表示\n--plain : 端末の画像対応の確認や画像を使わないテキストTUI\n--color auto|always|never : 色の指定\n--graphics auto|off|kitty : 数式画像の方式\n--inline-math image|text : インライン数式の表示（既定imageは対応端末で画像）\n--table-math image|text : 表のセルの数式の表示（既定image）\n--watch : ファイルの変更を監視して自動で再読込\n\n対応端末のブロック数式は画像、それ以外はTeXソースを表示します。\nインライン数式も同じ端末で画像にします（--inline-math textでTeXのまま）。\n対応端末では、最上位の段落・見出しにあるローカルのPNG/JPEG画像を表示します。\nそれ以外のMarkdown画像は代替テキストと参照先を表示します。\nリンクを開く操作はありません。"
+        "# fumi 操作一覧\n\n読み取り専用Markdownビューア（v1）\n\nj / ↓ : 1表示行下\nk / ↑ : 1表示行上\nCtrl+d / Ctrl+u : 半画面下 / 上\nCtrl+f / PageDown : 1画面下（1行重複）\nCtrl+b / PageUp : 1画面上（1行重複）\ngg / Home : 先頭\nG / End : 末尾\n? : ヘルプを開閉\nR : 文書を再読込（ファイル入力のみ）\nq : ツールを終了（ヘルプ表示中も同じ）\nEsc : 検索語・ハイライトを解除、ヘルプから本文へ戻る\n/ : 検索入力（最大{SEARCH_LIMIT}書記素）\nn / N : 次 / 前の一致（循環）\nホイール : {WHEEL_LINES}表示行上下\nv / V : 文字 / 行のカーソルを出す（画面内の現在の一致、なければ上端の行に）\nドラッグ : 文字単位で選択\n選択中 h / l / 0 / $ : 左 / 右 / 行頭 / 行末へ\n選択中 H / M / L : 画面の上端 / 中央 / 下端の行へ\n選択中 他の移動キー : 上下へ\n選択中 Space : カーソルの位置から選択を開始（もう一度で解除）\n選択中 Enter / y : 確定して元のMarkdownをコピー\n選択中 o : 動かす端を反対側へ\n選択中 v / V : 文字と行の切替（同じキーで終了）\n選択中 Esc / Ctrl+c : 選択を終了\n検索中 Enter : 確定、Esc / Ctrl+c : 取消\n検索中 Backspace : 1書記素削除、Ctrl+u : 全消去\nCtrl+c : 割り込み終了（130）\nCtrl+z : 中断、fgで復帰\n\nヘルプでも移動できます。本文位置は変わりません。\nサイズ不足中はq / Ctrl+cで終了できます。\n\nfumi - : パイプ・リダイレクトの標準入力を表示\n--plain : 端末の画像対応の確認や画像を使わないテキストTUI\n--color auto|always|never : 色の指定\n--graphics auto|off|kitty : 数式画像の方式\n--inline-math image|text : インライン数式の表示（既定imageは対応端末で画像）\n--table-math image|text : 表のセルの数式の表示（既定image）\n--watch : ファイルの変更を監視して自動で再読込\n\n対応端末のブロック数式は画像、それ以外はTeXソースを表示します。\nインライン数式も同じ端末で画像にします（--inline-math textでTeXのまま）。\n対応端末では、最上位の段落・見出しにあるローカルのPNG/JPEG画像を表示します。\nそれ以外のMarkdown画像は代替テキストと参照先を表示します。\nリンクを開く操作はありません。"
     )
 }
 
@@ -46,6 +49,8 @@ pub enum Action {
     Suspend,
     /// 文書の再読込（仕様3.1節）。読込は端末ループが行う。
     Reload,
+    /// 選択した行の元のMarkdownをクリップボードへ書き込む（仕様4.6節）。書き込みは端末ループが行う。
+    Copy(String),
 }
 
 /// 本文とヘルプで共通のスクロール操作。
@@ -137,6 +142,10 @@ pub struct App {
     notice: String,
     help_visible: bool,
     help: Pane,
+    /// 本文の選択（仕様4.6節）。選択中はキー操作を選択の範囲の変更に使う。
+    selection: Option<Selection>,
+    /// 左ボタンを押した本文の位置。ドラッグしたら、ここから文字単位の選択を始める。
+    mouse_press: Option<Pos>,
     layout_width: usize,
     width: u16,
     height: u16,
@@ -161,6 +170,8 @@ impl App {
             notice: String::new(),
             help_visible: false,
             help: Pane::new(Document::parse(help_text())),
+            selection: None,
+            mouse_press: None,
             layout_width: 0,
             width: 0,
             height: 0,
@@ -202,6 +213,10 @@ impl App {
     }
     pub fn search(&self) -> &Search {
         &self.search
+    }
+    /// 本文の選択。
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection
     }
     /// 次のキー操作までステータスに出すお知らせを設定する。
     pub fn set_notice(&mut self, notice: &str) {
@@ -292,7 +307,23 @@ impl App {
     fn relayout(&mut self) {
         let lines = self.layout_body(self.body_width());
         let viewport = self.viewport();
+        // 選択と押した位置は、同じソース位置を表示する新しい位置へ移す。
+        let old = &self.body.lines;
+        let source = |pos: Pos| selection::source_of(old, pos);
+        let selection = self
+            .selection
+            .and_then(|s| Some((s, source(s.anchor)?, source(s.cursor)?)));
+        let press = self.mouse_press.and_then(source);
         self.body.relayout(lines, viewport);
+        let new = &self.body.lines;
+        // 画像ができて元の行が画像の行になった場合は、その後の行（数式の `[math]` 等）へ移す。
+        let pos = |source: usize| {
+            let pos = selection::pos_of_source(new, anchored_row(new, source), source);
+            selection::off_image(new, pos, true)
+        };
+        self.selection =
+            selection.map(|(s, anchor, cursor)| s.moved(new, pos(anchor), pos(cursor)));
+        self.mouse_press = press.map(pos);
     }
 
     /// 本文の表示行を作る。画像表示中は、ローカル画像を前後の本文から分けた行にする。
@@ -355,6 +386,9 @@ impl App {
         let anchor = line_start(&document.source, line);
         self.body.document = document;
         self.body.pending_g = false;
+        // 内容が変わるため、選択は引き継がない。
+        self.selection = None;
+        self.mouse_press = None;
         self.doc = DocumentState::default();
         self.generation += 1;
         if !self.search.query.is_empty() || self.search.input.is_some() {
@@ -392,6 +426,8 @@ impl App {
         self.height = height;
         if self.too_small() {
             self.search.input = None;
+            self.selection = None;
+            self.mouse_press = None;
             self.help_visible = false;
             self.clear_pending_g();
             return;
@@ -416,7 +452,7 @@ impl App {
         self.notice.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
-            if self.search.input.take().is_some() {
+            if self.search.input.take().is_some() || self.selection.take().is_some() {
                 return Action::None;
             }
             return Action::Exit(130);
@@ -444,7 +480,215 @@ impl App {
             self.search_key(ctrl, key.code);
             return Action::None;
         }
+        if self.selection.is_some() {
+            return self.selection_key(ctrl, key.code);
+        }
         self.view_key(ctrl, key.code)
+    }
+
+    /// 移動キーの移動量。本文・ヘルプ・選択で共通。
+    fn movement(&self, ctrl: bool, code: KeyCode) -> Option<Scroll> {
+        let v = self.viewport();
+        let half = (v / 2).max(1);
+        let page = v.saturating_sub(1).max(1);
+        Some(match (ctrl, code) {
+            (false, KeyCode::Char('j') | KeyCode::Down) => Scroll::Down(1),
+            (false, KeyCode::Char('k') | KeyCode::Up) => Scroll::Up(1),
+            (true, KeyCode::Char('d')) => Scroll::Down(half),
+            (true, KeyCode::Char('u')) => Scroll::Up(half),
+            (true, KeyCode::Char('f')) | (false, KeyCode::PageDown) => Scroll::Down(page),
+            (true, KeyCode::Char('b')) | (false, KeyCode::PageUp) => Scroll::Up(page),
+            (false, KeyCode::Home) => Scroll::Top,
+            (false, KeyCode::End | KeyCode::Char('G')) => Scroll::Bottom,
+            _ => return None,
+        })
+    }
+
+    /// 選択中の操作（仕様4.6節）。移動キーは選択の動かす側を動かす。
+    fn selection_key(&mut self, ctrl: bool, code: KeyCode) -> Action {
+        self.doc.deferred_image_anchor = None;
+        if std::mem::take(&mut self.body.pending_g) {
+            if !ctrl && code == KeyCode::Esc {
+                return Action::None;
+            }
+            if !ctrl && code == KeyCode::Char('g') {
+                self.move_cursor(Scroll::Top);
+                return Action::None;
+            }
+        }
+        if !ctrl {
+            match code {
+                KeyCode::Char('q') => return Action::Exit(0),
+                KeyCode::Esc => {
+                    self.selection = None;
+                    return Action::None;
+                }
+                // Vimと同じく、同じ種類のキーで取消、別の種類のキーで切り替える。
+                KeyCode::Char(c @ ('v' | 'V')) => {
+                    let mode = if c == 'v' { Mode::Char } else { Mode::Line };
+                    match &mut self.selection {
+                        Some(s) if s.mode == mode => self.selection = None,
+                        Some(s) => s.mode = mode,
+                        None => {}
+                    }
+                    return Action::None;
+                }
+                // Enterで確定してコピーする。Vimに慣れた利用者のため `y` も同じ。
+                KeyCode::Enter | KeyCode::Char('y') => return self.copy_selection(),
+                KeyCode::Char(' ') => {
+                    if let Some(s) = &mut self.selection {
+                        s.toggle_anchor();
+                    }
+                    return Action::None;
+                }
+                // 動かす側を選択の反対の端へ替える。
+                KeyCode::Char('o') => {
+                    let lines = &self.body.lines;
+                    if let Some(s) = &mut self.selection {
+                        s.swap(lines);
+                    }
+                    self.reveal_cursor();
+                    return Action::None;
+                }
+                KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right => {
+                    let forward = matches!(code, KeyCode::Char('l') | KeyCode::Right);
+                    let lines = &self.body.lines;
+                    if let Some(s) = &mut self.selection {
+                        s.move_horizontal(lines, forward);
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char(c @ ('0' | '$')) => {
+                    let lines = &self.body.lines;
+                    if let Some(s) = &mut self.selection {
+                        s.move_line_edge(lines, c == '$');
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char('g') => {
+                    self.body.pending_g = true;
+                    return Action::None;
+                }
+                KeyCode::Char(c @ ('H' | 'M' | 'L')) => {
+                    self.move_cursor_on_screen(c);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(scroll) = self.movement(ctrl, code) {
+            self.move_cursor(scroll);
+        }
+        Action::None
+    }
+
+    /// 選択の動かす側を、Vimの `H` / `M` / `L` と同じく画面の上端・中央・下端の行へ移す。
+    /// 本文はスクロールしない。文書が画面より短いときは、表示している行の中で数える。
+    /// 移す先が画像の行なら、画面内の画像でない行を選ぶ（上端は下、下端は上、中央は
+    /// 近い側を優先する）。
+    fn move_cursor_on_screen(&mut self, key: char) {
+        let lines = &self.body.lines;
+        let top = self.body.top;
+        let shown = self.viewport().min(lines.len().saturating_sub(top)).max(1);
+        let row = match key {
+            'H' => top,
+            'L' => top + shown - 1,
+            _ => top + (shown - 1) / 2,
+        };
+        let after = selection::text_row(lines, row, true);
+        let before = selection::text_row(lines, row, false);
+        let prefer_after = match key {
+            'H' => true,
+            'L' => false,
+            _ => after.abs_diff(row) <= row.abs_diff(before),
+        };
+        let (first, second) = if prefer_after {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        let on_screen = |r: usize| (top..top + shown).contains(&r);
+        let target = if on_screen(first) || !on_screen(second) {
+            first
+        } else {
+            second
+        };
+        if let Some(s) = &mut self.selection {
+            s.move_to_row(lines, target);
+        }
+        self.reveal_cursor();
+    }
+
+    /// 選択の動かす側を上下に動かし、その行が見えるように本文をスクロールする。
+    fn move_cursor(&mut self, scroll: Scroll) {
+        let lines = &self.body.lines;
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let last = lines.len().saturating_sub(1);
+        let row = selection.cursor.row;
+        let row = match scroll {
+            Scroll::Down(n) => row.saturating_add(n).min(last),
+            Scroll::Up(n) => row.saturating_sub(n),
+            Scroll::Top => 0,
+            Scroll::Bottom => last,
+        };
+        selection.move_to_row(lines, row);
+        self.reveal_cursor();
+    }
+
+    /// 選択の動かす側の行が見えるように本文をスクロールする。
+    fn reveal_cursor(&mut self) {
+        let Some(cursor) = self.selection.map(|s| s.cursor.row) else {
+            return;
+        };
+        let viewport = self.viewport().max(1);
+        if cursor < self.body.top {
+            self.body.top = cursor;
+        } else if cursor >= self.body.top + viewport {
+            self.body.top = cursor + 1 - viewport;
+        }
+        self.body.clamp(viewport);
+    }
+
+    /// 選択を始める位置。画面内に現在の一致があればその先頭、なければ本文の上端の行の
+    /// 最初の内容（リストの記号等の後）。
+    fn selection_start(&self) -> Pos {
+        let lines = &self.body.lines;
+        let visible = self.body.top..self.body.top + self.viewport();
+        let pos = self
+            .search
+            .current
+            .and_then(|i| self.search.matches.get(i))
+            .map(|m| selection::pos_of_source(lines, anchored_row(lines, m.start()), m.start()))
+            .filter(|pos| visible.contains(&pos.row))
+            .unwrap_or_else(|| selection::first_content(lines, self.body.top));
+        // 画像の行にはカーソルを置かない（仕様4.6節）。
+        selection::off_image(lines, pos, true)
+    }
+
+    /// 選択した部分の元のMarkdownを取り出し、選択を終える。開始位置を決める前は
+    /// 何もせず、Spaceを案内する。
+    fn copy_selection(&mut self) -> Action {
+        if self.selection.is_some_and(|s| !s.anchored) {
+            self.notice = "Spaceで開始位置を決めてください".into();
+            return Action::None;
+        }
+        let text = self.selected_text();
+        self.selection = None;
+        match text {
+            Some(text) => Action::Copy(text),
+            None => {
+                self.notice = "コピーする内容がありません".into();
+                Action::None
+            }
+        }
+    }
+
+    /// 選択に対応する元のMarkdown（仕様4.6節）。
+    pub fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        selection::text(&selection, &self.body.lines, &self.body.document)
     }
 
     /// 検索語の入力中の操作。
@@ -512,6 +756,15 @@ impl App {
                     return Action::None;
                 }
                 KeyCode::Char('R') if !self.help_visible => return Action::Reload,
+                KeyCode::Char(c @ ('v' | 'V'))
+                    if !self.help_visible && !self.body.lines.is_empty() =>
+                {
+                    let mode = if c == 'v' { Mode::Char } else { Mode::Line };
+                    let start = self.selection_start();
+                    self.selection = Some(Selection::new(mode, start, &self.body.lines));
+                    self.reveal_cursor();
+                    return Action::None;
+                }
                 KeyCode::Char('n' | 'N') if !self.help_visible => {
                     self.next_match(code == KeyCode::Char('N'));
                     return Action::None;
@@ -524,21 +777,9 @@ impl App {
             }
         }
         self.doc.deferred_image_anchor = None;
-        let v = self.viewport();
-        let half = (v / 2).max(1);
-        let page = v.saturating_sub(1).max(1);
-        let scroll = match (ctrl, code) {
-            (false, KeyCode::Char('j') | KeyCode::Down) => Scroll::Down(1),
-            (false, KeyCode::Char('k') | KeyCode::Up) => Scroll::Up(1),
-            (true, KeyCode::Char('d')) => Scroll::Down(half),
-            (true, KeyCode::Char('u')) => Scroll::Up(half),
-            (true, KeyCode::Char('f')) | (false, KeyCode::PageDown) => Scroll::Down(page),
-            (true, KeyCode::Char('b')) | (false, KeyCode::PageUp) => Scroll::Up(page),
-            (false, KeyCode::Home) => Scroll::Top,
-            (false, KeyCode::End | KeyCode::Char('G')) => Scroll::Bottom,
-            _ => return Action::None,
-        };
-        self.scroll(scroll);
+        if let Some(scroll) = self.movement(ctrl, code) {
+            self.scroll(scroll);
+        }
         Action::None
     }
 
@@ -779,8 +1020,53 @@ impl App {
         match event.kind {
             MouseEventKind::ScrollDown => self.scroll(Scroll::Down(WHEEL_LINES)),
             MouseEventKind::ScrollUp => self.scroll(Scroll::Up(WHEEL_LINES)),
+            // ヘルプは選択の対象にしない（仕様4.6節）。
+            _ if self.help_visible => {}
+            MouseEventKind::Down(MouseButton::Left) => {
+                // クリックだけでは選択しない。前の選択は取り消す。
+                self.selection = None;
+                self.body.pending_g = false;
+                self.mouse_press = self.body_pos(event.row, event.column, true);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(anchor) = self.mouse_press else {
+                    return;
+                };
+                let viewport = self.viewport();
+                // 本文の上端・下端（ステータス行を含む）へ引っ張ると1行ずつスクロールする。
+                let row = usize::from(event.row);
+                if row == 0 {
+                    self.body.scroll(Scroll::Up(1), viewport);
+                } else if row >= viewport {
+                    self.body.scroll(Scroll::Down(1), viewport);
+                }
+                let row = row.min(viewport.saturating_sub(1)) as u16;
+                let forward = usize::from(row) + self.body.top >= anchor.row;
+                let Some(cursor) = self.body_pos(row, event.column, forward) else {
+                    return;
+                };
+                let lines = &self.body.lines;
+                // ドラッグは開始位置を決めた選択として扱う。
+                let mut selection = Selection::new(Mode::Char, anchor, lines);
+                selection.anchored = true;
+                self.selection = Some(selection.moved(lines, anchor, cursor));
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_press = None,
             _ => {}
         }
+    }
+
+    /// 画面の行 `row`・列 `column` にある本文の位置。文書が画面より短い場合は最終行。
+    /// 画像の行なら、`forward` の向きで最も近い画像でない行の最初の内容。ステータス行は `None`。
+    fn body_pos(&self, row: u16, column: u16, forward: bool) -> Option<Pos> {
+        let row = usize::from(row);
+        if row >= self.viewport() || self.body.lines.is_empty() {
+            return None;
+        }
+        let row = (self.body.top + row).min(self.body.lines.len() - 1);
+        let column = usize::from(column.saturating_sub(self.left_margin()));
+        let pos = selection::pos_at(&self.body.lines, row, column);
+        Some(selection::off_image(&self.body.lines, pos, forward))
     }
 
     /// 本文の表示行に、確定したコードの色と検索の一致を重ねる。
@@ -828,6 +1114,48 @@ impl App {
         Line::from(spans)
     }
 
+    /// 表示行の選択した部分 `selected` を反転する。行単位では本文幅まで塗る。文字単位で
+    /// 選択の途中にある空の行は1セル塗る。画像の下のセルは反転しない。透明な背景の画像が
+    /// 文字色の背景に重なって読めなくなるため（数式の検索の一致と同じ理由）。
+    fn select_line(
+        &self,
+        line: Line<'static>,
+        display: &DisplayLine,
+        selected: std::ops::Range<usize>,
+        mode: Mode,
+    ) -> Line<'static> {
+        // 画像だけの行（ブロックの画像、インライン数式の上下にはみ出す行）はそのまま。
+        if display.image.is_some() || display.formulas.iter().any(|f| f.text.is_empty()) {
+            return line;
+        }
+        let mut spans = Vec::new();
+        let mut offset = 0;
+        for span in line.spans {
+            for g in span.content.graphemes(true) {
+                let formula = display.formulas.iter().any(|f| f.text.contains(&offset));
+                let style = if formula || !selected.contains(&offset) {
+                    span.style
+                } else {
+                    span.style.add_modifier(Modifier::REVERSED)
+                };
+                spans.push(Span::styled(g.to_string(), style));
+                offset += g.len();
+            }
+        }
+        let mut line = Line::from(spans);
+        let rest = match mode {
+            Mode::Line => self.body_width().saturating_sub(line.width()),
+            Mode::Char => usize::from(line.width() == 0),
+        };
+        if rest > 0 && display.formulas.is_empty() {
+            line.spans.push(Span::styled(
+                " ".repeat(rest),
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
+        }
+        line
+    }
+
     pub fn status(&self) -> String {
         let width = usize::from(self.width);
         if let Some(input) = &self.search.input {
@@ -852,9 +1180,29 @@ impl App {
             " HELP"
         } else if pending {
             " g待ち"
+        } else if self.selection.is_some_and(|s| s.anchored) {
+            " Enter コピー Esc 取消"
+        } else if self.selection.is_some() {
+            " Space 開始 Esc 取消"
         } else {
             " ? ヘルプ"
         };
+        // 選択の状態は検索の状態と同じく、狭い画面でも最後まで残す。
+        let selection = self
+            .selection
+            .filter(|_| !self.help_visible)
+            .map(|s| {
+                let kind = match s.mode {
+                    Mode::Char => "文字",
+                    Mode::Line => "行",
+                };
+                if s.anchored {
+                    format!(" 選択({kind}){}行", s.rows().count())
+                } else {
+                    format!(" カーソル({kind})")
+                }
+            })
+            .unwrap_or_default();
         let search_status = if !self.help_visible && !self.search.query.is_empty() {
             if self.search.matches.is_empty() {
                 " 見つかりません".into()
@@ -870,6 +1218,7 @@ impl App {
         } else {
             String::new()
         };
+        let search_status = format!("{search_status}{selection}");
         let notice = if self.help_visible || self.notice.is_empty() {
             String::new()
         } else {
@@ -935,14 +1284,20 @@ impl App {
         );
         let pane = self.active();
         self.highlight_waiting.borrow_mut().clear();
+        let selection = self.selection.filter(|_| !self.help_visible);
         let text: Vec<_> = pane
             .lines
             .iter()
+            .enumerate()
             .skip(pane.top)
             .take(self.viewport())
-            .map(|l| {
+            .map(|(row, l)| {
                 if self.help_visible {
                     l.line.clone()
+                } else if let Some(s) = selection
+                    && let Some(span) = s.span(&pane.lines, row)
+                {
+                    self.select_line(self.highlight_line(l), l, span, s.mode)
                 } else {
                     self.highlight_line(l)
                 }
